@@ -162,8 +162,10 @@ python web.py   # Starts on port 8080 (or $PORT)
 **Deploy to Zeabur:**
 1. Push repo to GitHub
 2. Connect in Zeabur dashboard → auto-detects Dockerfile
-3. Set env vars: `DISCORD_WEBHOOK_URL`, `DISCORD_CRITICAL_WEBHOOK_URL` (optional)
+3. Set env vars: `DISCORD_WEBHOOK_URL`, `DISCORD_CRITICAL_WEBHOOK_URL` (optional), and `DASHBOARD_TOKEN` (16+ random characters, e.g. `openssl rand -hex 16`)
 4. Dashboard is live at your Zeabur URL
+
+Reading the dashboard is public. Changing the watchlist, thresholds or starting a scan needs the `X-Admin-Token` header; the page asks for the token once and keeps it in the browser. Without `DASHBOARD_TOKEN` those actions are disabled.
 
 ## Automation (Cron)
 

@@ -8,7 +8,8 @@ if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
 
-from fastapi import FastAPI
+import hmac, re
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -241,10 +242,12 @@ pre{{white-space:pre-wrap;line-height:1.6;font-size:13px;font-family:monospace}}
 </div>
 <div class="summary-box"><pre>{summary}</pre></div>
 <script>
-function refresh(){{fetch('/api/refresh',{{method:'POST'}}).then(()=>setTimeout(poll,45000))}}
-function addTicker(){{const i=document.getElementById('wl-input');const t=i.value.trim().toUpperCase();if(!t)return;fetch('/api/watchlist/add',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{ticker:t}})}}).then(()=>location.reload())}}
-function removeTicker(t){{fetch('/api/watchlist/remove',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{ticker:t}})}}).then(()=>location.reload())}}
-function saveConfig(){{const inputs=document.querySelectorAll('.cfg-input');const body={{}};inputs.forEach(i=>body[i.name]=parseFloat(i.value));fetch('/api/config',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(body)}}).then(()=>{{document.getElementById('cfg-msg').textContent='✓ Saved';setTimeout(()=>document.getElementById('cfg-msg').textContent='',2000)}})}}
+function adm(){{let k=localStorage.getItem('adm');if(!k){{k=prompt('Admin token')||'';localStorage.setItem('adm',k)}}return {{'Content-Type':'application/json','X-Admin-Token':k}}}}
+function chk(r){{if(r.status===401){{localStorage.removeItem('adm');alert('Wrong token')}}return r}}
+function refresh(){{fetch('/api/refresh',{{method:'POST',headers:adm()}}).then(chk).then(()=>setTimeout(poll,45000))}}
+function addTicker(){{const i=document.getElementById('wl-input');const t=i.value.trim().toUpperCase();if(!t)return;fetch('/api/watchlist/add',{{method:'POST',headers:adm(),body:JSON.stringify({{ticker:t}})}}).then(chk).then(()=>location.reload())}}
+function removeTicker(t){{fetch('/api/watchlist/remove',{{method:'POST',headers:adm(),body:JSON.stringify({{ticker:t}})}}).then(chk).then(()=>location.reload())}}
+function saveConfig(){{const inputs=document.querySelectorAll('.cfg-input');const body={{}};inputs.forEach(i=>body[i.name]=parseFloat(i.value));fetch('/api/config',{{method:'POST',headers:adm(),body:JSON.stringify(body)}}).then(chk).then(()=>{{document.getElementById('cfg-msg').textContent='✓ Saved';setTimeout(()=>document.getElementById('cfg-msg').textContent='',2000)}})}}
 let lastUpdate='';
 function poll(){{fetch('/api/summary').then(r=>r.json()).then(d=>{{if(d.updated_at&&d.updated_at!==lastUpdate){{lastUpdate=d.updated_at;document.querySelector('.updated').textContent='Updated: '+d.updated_at;location.reload()}}}}catch(e=>{{}})}}
 setInterval(poll,60000);
@@ -366,6 +369,25 @@ def api_watchlist():
     return JSONResponse(config)
 
 
+TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
+
+
+def require_admin(x_admin_token: str = Header(default="")):
+    """Write endpoints need DASHBOARD_TOKEN. Unset or short token = writes disabled."""
+    expected = os.environ.get("DASHBOARD_TOKEN", "")
+    if len(expected) < 16:
+        raise HTTPException(503, "Writes disabled: set DASHBOARD_TOKEN (16+ chars)")
+    if not hmac.compare_digest(x_admin_token.encode(), expected.encode()):
+        raise HTTPException(401, "Invalid or missing X-Admin-Token")
+
+
+def _valid_ticker(raw) -> str:
+    t = str(raw or "").strip().upper()
+    if not TICKER_RE.match(t):
+        raise HTTPException(400, "Invalid ticker")
+    return t
+
+
 @app.get("/api/config")
 def api_config():
     """Return alert threshold configuration."""
@@ -373,30 +395,34 @@ def api_config():
     return JSONResponse(config.get("alerts", {}))
 
 
-@app.post("/api/config")
+@app.post("/api/config", dependencies=[Depends(require_admin)])
 def api_config_update(body: dict):
     """Update alert thresholds. Accepts partial updates."""
     config = json.loads(open("watchlist.json").read())
     alerts = config.get("alerts", {})
     for k, v in body.items():
         if k in alerts:
-            alerts[k] = float(v)
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"{k} must be a number")
+            if f != f or f in (float("inf"), float("-inf")):
+                raise HTTPException(400, f"{k} must be finite")
+            alerts[k] = f
     config["alerts"] = alerts
     Path("watchlist.json").write_text(json.dumps(config, indent=2))
     return JSONResponse({"message": "Config updated", "alerts": alerts})
 
 
-@app.post("/api/watchlist/add")
+@app.post("/api/watchlist/add", dependencies=[Depends(require_admin)])
 def api_watchlist_add(body: dict):
     from watchlist import add_ticker
-    ticker = body.get("ticker", "").upper()
-    if not ticker:
-        return JSONResponse({"error": "ticker required"}, status_code=400)
+    ticker = _valid_ticker(body.get("ticker"))
     msg = add_ticker(ticker)
     return JSONResponse({"message": msg, "ticker": ticker})
 
 
-@app.post("/api/watchlist/remove")
+@app.post("/api/watchlist/remove", dependencies=[Depends(require_admin)])
 def api_watchlist_remove(body: dict):
     from watchlist import remove_ticker
     ticker = body.get("ticker", "").upper()
@@ -446,16 +472,30 @@ def manifest():
     })
 
 
-@app.post("/api/refresh")
+_scan_lock = threading.Lock()
+
+
+def _run_scan_once():
+    if not _scan_lock.acquire(blocking=False):
+        return
+    try:
+        _run_scan()
+    finally:
+        _scan_lock.release()
+
+
+@app.post("/api/refresh", dependencies=[Depends(require_admin)])
 def api_refresh():
-    threading.Thread(target=_run_scan, daemon=True).start()
+    if _scan_lock.locked():
+        return JSONResponse({"status": "scan already running"})
+    threading.Thread(target=_run_scan_once, daemon=True).start()
     return JSONResponse({"status": "refresh started"})
 
 
 @app.get("/ticker/{symbol}", response_class=HTMLResponse)
 def ticker_page(symbol: str):
     """Dedicated ticker detail page."""
-    t = symbol.upper()
+    t = _valid_ticker(symbol)
     data = _get_ticker_data(t)
     techs = data.get("technicals", {})
     earn = data.get("earnings", {})
